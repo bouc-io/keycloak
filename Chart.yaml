@@ -1,0 +1,38 @@
+apiVersion: v2
+name: keycloak-chart
+description: >-
+  Keycloak for the bouc.io platform, with its PostgreSQL database. An umbrella over the
+  codecentric keycloakx chart and the CloudPirates postgres chart (both on the official
+  images), replacing the deprecated Bitnami keycloak chart. Its own templates are the
+  three post-install Jobs: the realm import and the two client-secret syncs.
+type: application
+
+# Version of this umbrella chart. Bump it on every change; published OCI chart versions
+# are immutable (see documentation/getting-started/CHART-VERSION-LEDGER.md).
+version: 0.1.2
+
+# The Keycloak release this chart ships (the keycloakx dependency's appVersion).
+appVersion: "26.8.1"
+
+keywords:
+  - keycloak
+  - oidc
+  - sso
+  - postgresql
+  - kubernetes
+home: https://github.com/bouc-io
+sources:
+  - https://github.com/bouc-io/keycloak
+maintainers:
+  - name: bouc.io
+
+# Both pinned exactly. Chart.lock and charts/*.tgz are gitignored, as in the other chart
+# repos, so these pins are what makes every `helm dependency update` resolve the same.
+dependencies:
+  - name: keycloakx
+    version: "7.4.0"
+    repository: https://codecentric.github.io/helm-charts
+  - name: postgres
+    version: "0.22.1"
+    repository: oci://registry-1.docker.io/cloudpirates
+    condition: postgres.enabled

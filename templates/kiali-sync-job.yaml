@@ -1,0 +1,305 @@
+{{- if .Values.jobs.enabled }}
+{{- $k := .Values.jobs.kiali }}
+# kiali-client sync, moved out of Bitnami's extraDeploy. Same technique as the oauth2-proxy
+# sync: Keycloak is the source of truth for the OIDC client secret. This client lives in
+# the MASTER realm (Kiali's issuer_uri and all three Grafana OAuth URLs point at
+# /realms/master) and is NOT in any realm export, so the Job creates it when absent. One
+# value fans out to two namespaces because Grafana deliberately reuses kiali-client.
+#
+# The official kubectl image is distroless (no shell), so every kubectl step is its own
+# single-command container, run in order:
+#   fetch-secret     kcadm.sh writes kiali/kiali and grafana/grafana-oauth manifests
+#   delete-secrets   delete both Secrets first, not patch: they may still carry an
+#                    ownerReference from the retired boucio-kiali-oidc /
+#                    boucio-grafana-oauth ExternalSecrets, and a later ESO prune would
+#                    garbage-collect whatever we wrote into them
+#   apply-secrets    create both Secrets
+#   restart-kiali    Kiali and Grafana read the value once at start, so their pods must
+#   restart-grafana  restart. Deleting the pods by label tolerates absence (on a cold
+#                    bootstrap those HelmReleases may not have reconciled yet), which
+#                    `kubectl rollout restart` cannot do without a shell.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: keycloak-kiali-sync
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "keycloak-chart.labels" . | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: keycloak-kiali-sync
+  labels:
+    {{- include "keycloak-chart.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: keycloak-kiali-sync
+  labels:
+    {{- include "keycloak-chart.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: keycloak-kiali-sync
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: keycloak-kiali-sync
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: keycloak-kiali-sync
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "keycloak-chart.labels" . | nindent 4 }}
+    app.kubernetes.io/name: keycloak-kiali-sync
+  annotations:
+    {{- include "keycloak-chart.syncHookAnnotations" (dict "weight" 20) | nindent 4 }}
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 300
+  ttlSecondsAfterFinished: 300
+  template:
+    metadata:
+      labels:
+        {{- include "keycloak-chart.labels" . | nindent 8 }}
+        app.kubernetes.io/name: keycloak-kiali-sync
+      annotations:
+        sidecar.istio.io/inject: "false"
+    spec:
+      restartPolicy: Never
+      serviceAccountName: keycloak-kiali-sync
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      volumes:
+        - name: shared
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+      initContainers:
+        - name: fetch-secret
+          image: {{ .Values.jobs.images.keycloak | quote }}
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            {{- include "keycloak-chart.kcadmSecurityContext" . | nindent 12 }}
+          command:
+            - /bin/bash
+            - -c
+            - |
+              set -uo pipefail
+              KCADM=/opt/keycloak/bin/kcadm.sh
+
+              # The HelmRelease sets disableWait, so Keycloak may not be serving yet.
+              AUTH_OK=no
+              for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
+                if ${KCADM} config credentials \
+                     --server "${KC_SERVER_URL}" \
+                     --realm "${KC_ADMIN_REALM}" \
+                     --user "${KC_USER}" \
+                     --password "${KC_PASSWORD}"; then
+                  AUTH_OK=yes; break
+                fi
+                echo "[kiali-sync] Keycloak not ready yet (attempt ${attempt}/12); sleeping 10s"
+                sleep 10
+              done
+              if [ "${AUTH_OK}" != "yes" ]; then
+                echo "[kiali-sync] Could not authenticate to Keycloak"; exit 1
+              fi
+
+              find_client() {
+                ${KCADM} get clients -r "${KC_REALM}" -q clientId="${OIDC_CLIENT_ID}" --fields id \
+                  | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1
+              }
+
+              echo "[kiali-sync] Resolving client '${OIDC_CLIENT_ID}' in realm '${KC_REALM}'"
+              CID=$(find_client)
+
+              if [ -z "${CID}" ]; then
+                echo "[kiali-sync] Client absent; creating it in realm ${KC_REALM}"
+                ${KCADM} create clients -r "${KC_REALM}" \
+                  -s clientId="${OIDC_CLIENT_ID}" \
+                  -s name="Kiali and Grafana (OIDC)" \
+                  -s enabled=true \
+                  -s protocol=openid-connect \
+                  -s publicClient=false \
+                  -s bearerOnly=false \
+                  -s clientAuthenticatorType=client-secret \
+                  -s standardFlowEnabled=true \
+                  -s implicitFlowEnabled=false \
+                  -s directAccessGrantsEnabled=false \
+                  -s serviceAccountsEnabled=false \
+                  -s frontchannelLogout=true \
+                  -s "redirectUris=[\"${KIALI_REDIRECT_URI}\",\"${GRAFANA_REDIRECT_URI}\"]" \
+                  -s "webOrigins=[\"${KIALI_WEB_ORIGIN}\",\"${GRAFANA_WEB_ORIGIN}\"]" || true
+                CID=$(find_client)
+              else
+                # Pre-existing client: report only, never rewrite. A declarative overwrite
+                # would silently drop redirect URIs added by hand in the admin console.
+                echo "[kiali-sync] Client already exists (UUID '${CID}'); leaving its configuration untouched"
+                REDIRECTS=$(${KCADM} get "clients/${CID}" -r "${KC_REALM}" --fields redirectUris 2>&1 || true)
+                echo "[kiali-sync] Current redirectUris: ${REDIRECTS}"
+                case "${REDIRECTS}" in
+                  *kiali*) : ;;
+                  *) echo "[kiali-sync] WARNING: no Kiali redirect URI (${KIALI_REDIRECT_URI}) on this client; Kiali login will fail" ;;
+                esac
+                case "${REDIRECTS}" in
+                  *grafana*) : ;;
+                  *) echo "[kiali-sync] WARNING: no Grafana redirect URI (${GRAFANA_REDIRECT_URI}) on this client; Grafana login will fail" ;;
+                esac
+              fi
+
+              if [ -z "${CID}" ]; then
+                echo "[kiali-sync] Client ${OIDC_CLIENT_ID} could not be created or resolved"; exit 1
+              fi
+
+              # Secret values are never echoed: only their length is logged.
+              extract() { sed -n 's/.*"value"[[:space:]]*:[[:space:]]*"\([^"\\]*\)".*/\1/p'; }
+
+              echo "[kiali-sync] Fetching existing client secret"
+              SECRET_VALUE=$(${KCADM} get "clients/${CID}/client-secret" -r "${KC_REALM}" 2>/dev/null | extract)
+
+              if [ -z "${SECRET_VALUE}" ] || [ "${SECRET_VALUE}" = "**********" ]; then
+                echo "[kiali-sync] Existing secret unavailable or masked; requesting regeneration"
+                SECRET_VALUE=$(${KCADM} create "clients/${CID}/client-secret" -r "${KC_REALM}" 2>/dev/null | extract)
+                if [ -z "${SECRET_VALUE}" ] || [ "${SECRET_VALUE}" = "**********" ]; then
+                  echo "[kiali-sync] Regeneration did not return a value; retrying fetch"
+                  SECRET_VALUE=$(${KCADM} get "clients/${CID}/client-secret" -r "${KC_REALM}" 2>/dev/null | extract)
+                fi
+              fi
+
+              if [ -z "${SECRET_VALUE}" ] || [ "${SECRET_VALUE}" = "**********" ]; then
+                echo "[kiali-sync] Client secret empty or masked after regeneration attempts"; exit 1
+              fi
+              echo "[kiali-sync] Client secret obtained (length ${#SECRET_VALUE})"
+
+              # Quoted single-line stringData on purpose: Kiali reads /kiali-secret/oidc-secret
+              # with no trimming, so a trailing newline yields an invalid_client at login.
+              cat <<EOF >/shared/kiali-secret.yaml
+              apiVersion: v1
+              kind: Secret
+              metadata:
+                name: kiali
+                namespace: ${KIALI_NAMESPACE}
+              type: Opaque
+              stringData:
+                oidc-secret: "${SECRET_VALUE}"
+              EOF
+              cat <<EOF >/shared/grafana-secret.yaml
+              apiVersion: v1
+              kind: Secret
+              metadata:
+                name: grafana-oauth
+                namespace: ${GRAFANA_NAMESPACE}
+              type: Opaque
+              stringData:
+                client-secret: "${SECRET_VALUE}"
+              EOF
+              echo "[kiali-sync] Manifests written for kiali/oidc-secret and grafana-oauth/client-secret"
+          env:
+            - name: HOME
+              value: /tmp
+            - name: KC_SERVER_URL
+              value: {{ include "keycloak-chart.url" . | quote }}
+            - name: KC_ADMIN_REALM
+              value: master
+            {{- include "keycloak-chart.adminEnv" . | nindent 12 }}
+            - name: KC_REALM
+              value: {{ $k.realm | quote }}
+            - name: OIDC_CLIENT_ID
+              value: {{ $k.clientId | quote }}
+            - name: KIALI_NAMESPACE
+              value: {{ $k.kialiNamespace | quote }}
+            - name: GRAFANA_NAMESPACE
+              value: {{ $k.grafanaNamespace | quote }}
+            - name: KIALI_REDIRECT_URI
+              value: {{ printf "https://kiali.%s/*" .Values.domain | quote }}
+            - name: GRAFANA_REDIRECT_URI
+              value: {{ printf "https://grafana.%s/*" .Values.domain | quote }}
+            - name: KIALI_WEB_ORIGIN
+              value: {{ printf "https://kiali.%s" .Values.domain | quote }}
+            - name: GRAFANA_WEB_ORIGIN
+              value: {{ printf "https://grafana.%s" .Values.domain | quote }}
+          volumeMounts:
+            - name: shared
+              mountPath: /shared
+            - name: tmp
+              mountPath: /tmp
+        - name: delete-secrets
+          image: {{ .Values.jobs.images.kubectl | quote }}
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            {{- include "keycloak-chart.kubectlSecurityContext" . | nindent 12 }}
+          args: ["delete", "-f", "/shared/", "--ignore-not-found"]
+          env:
+            - name: HOME
+              value: /tmp
+          volumeMounts:
+            - name: shared
+              mountPath: /shared
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+        - name: apply-secrets
+          image: {{ .Values.jobs.images.kubectl | quote }}
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            {{- include "keycloak-chart.kubectlSecurityContext" . | nindent 12 }}
+          args: ["apply", "-f", "/shared/"]
+          env:
+            - name: HOME
+              value: /tmp
+          volumeMounts:
+            - name: shared
+              mountPath: /shared
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+        - name: restart-kiali
+          image: {{ .Values.jobs.images.kubectl | quote }}
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            {{- include "keycloak-chart.kubectlSecurityContext" . | nindent 12 }}
+          args:
+            - delete
+            - pod
+            - --namespace={{ $k.kialiNamespace }}
+            - --selector={{ $k.kialiSelector }}
+            - --ignore-not-found
+            - --wait=false
+          env:
+            - name: HOME
+              value: /tmp
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      containers:
+        - name: restart-grafana
+          image: {{ .Values.jobs.images.kubectl | quote }}
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            {{- include "keycloak-chart.kubectlSecurityContext" . | nindent 12 }}
+          args:
+            - delete
+            - pod
+            - --namespace={{ $k.grafanaNamespace }}
+            - --selector={{ $k.grafanaSelector }}
+            - --ignore-not-found
+            - --wait=false
+          env:
+            - name: HOME
+              value: /tmp
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+{{- end }}

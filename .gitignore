@@ -1,0 +1,8 @@
+tmp.yaml
+temp.yaml
+
+.DS_Store
+
+# Chart dependencies (fetched by helm dependency update; versions pinned in Chart.yaml)
+**/charts/*.tgz
+*.lock

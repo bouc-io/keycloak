@@ -1,0 +1,229 @@
+{{- if .Values.jobs.enabled }}
+{{- $o := .Values.jobs.oauthproxy }}
+# oauth2-proxy client-secret sync, moved out of Bitnami's extraDeploy. Keycloak is the
+# source of truth for the oauth2-proxy client secret, so nothing has to be pre-seeded on a
+# cold bootstrap. The Job reads it with kcadm.sh (regenerating it if it comes back
+# masked) and writes Secret oauthproxy-client-secret into the keycloak and oauth2-proxy
+# namespaces, together with the cookie secret from ESO. oauth2-proxy reads it through
+# oauth2-proxy.config.existingSecret.
+#
+# The official kubectl image is distroless (no shell), so each kubectl step is its own
+# single-command container, in order:
+#   fetch-secret          official Keycloak image (bash and kcadm.sh) writes the manifests
+#                         to a shared emptyDir
+#   apply-secret          kubectl applies the directory in one command
+#   restart-oauth2-proxy  oauth2-proxy reads the client secret from env vars, once at
+#                         start, so its pods must restart or a regenerated secret leaves
+#                         every login failing with "unauthorized_client". Deleting the pods
+#                         by label tolerates absence (cold bootstrap), which
+#                         `kubectl rollout restart` cannot do without a shell.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: keycloak-oauthproxy-sync
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "keycloak-chart.labels" . | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: keycloak-oauthproxy-sync
+  labels:
+    {{- include "keycloak-chart.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "create", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: keycloak-oauthproxy-sync
+  labels:
+    {{- include "keycloak-chart.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: keycloak-oauthproxy-sync
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: keycloak-oauthproxy-sync
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: keycloak-oauthproxy-sync
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "keycloak-chart.labels" . | nindent 4 }}
+    app.kubernetes.io/name: keycloak-oauthproxy-sync
+  annotations:
+    {{- include "keycloak-chart.syncHookAnnotations" (dict "weight" 15) | nindent 4 }}
+spec:
+  ttlSecondsAfterFinished: 300
+  template:
+    metadata:
+      labels:
+        {{- include "keycloak-chart.labels" . | nindent 8 }}
+        app.kubernetes.io/name: keycloak-oauthproxy-sync
+      annotations:
+        sidecar.istio.io/inject: "false"
+    spec:
+      restartPolicy: Never
+      serviceAccountName: keycloak-oauthproxy-sync
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      volumes:
+        - name: shared
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+      initContainers:
+        - name: fetch-secret
+          image: {{ .Values.jobs.images.keycloak | quote }}
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            {{- include "keycloak-chart.kcadmSecurityContext" . | nindent 12 }}
+          command:
+            - /bin/bash
+            - -c
+            - |
+              set -uo pipefail
+              KCADM=/opt/keycloak/bin/kcadm.sh
+              echo "[oauthproxy-sync] Authenticating to ${KC_SERVER_URL}"
+              ${KCADM} config credentials \
+                --server "${KC_SERVER_URL}" \
+                --realm "${KC_ADMIN_REALM}" \
+                --user "${KC_USER}" \
+                --password "${KC_PASSWORD}" || { echo "[oauthproxy-sync] Could not authenticate to Keycloak"; exit 1; }
+
+              echo "[oauthproxy-sync] Resolving client '${OAUTHPROXY_CLIENT_ID}' in realm '${KC_REALM}'"
+              CLIENT_UUID=$(${KCADM} get clients -r "${KC_REALM}" -q clientId="${OAUTHPROXY_CLIENT_ID}" --fields id \
+                | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+              if [ -z "${CLIENT_UUID}" ]; then
+                echo "[oauthproxy-sync] Client ${OAUTHPROXY_CLIENT_ID} not found"; exit 1
+              fi
+              echo "[oauthproxy-sync] Client UUID: ${CLIENT_UUID}"
+
+              # Secret values are never echoed: only their length is logged.
+              extract() { sed -n 's/.*"value"[[:space:]]*:[[:space:]]*"\([^"\\]*\)".*/\1/p'; }
+
+              echo "[oauthproxy-sync] Fetching existing client secret"
+              SECRET_VALUE=$(${KCADM} get "clients/${CLIENT_UUID}/client-secret" -r "${KC_REALM}" 2>/dev/null | extract)
+
+              if [ -z "${SECRET_VALUE}" ] || [ "${SECRET_VALUE}" = "**********" ]; then
+                echo "[oauthproxy-sync] Existing secret unavailable or masked; requesting regeneration"
+                SECRET_VALUE=$(${KCADM} create "clients/${CLIENT_UUID}/client-secret" -r "${KC_REALM}" 2>/dev/null | extract)
+                if [ -z "${SECRET_VALUE}" ] || [ "${SECRET_VALUE}" = "**********" ]; then
+                  echo "[oauthproxy-sync] Regeneration did not return a value; retrying fetch"
+                  SECRET_VALUE=$(${KCADM} get "clients/${CLIENT_UUID}/client-secret" -r "${KC_REALM}" 2>/dev/null | extract)
+                fi
+              fi
+
+              if [ -z "${SECRET_VALUE}" ] || [ "${SECRET_VALUE}" = "**********" ]; then
+                echo "[oauthproxy-sync] Client secret empty or masked after regeneration attempts"; exit 1
+              fi
+              echo "[oauthproxy-sync] Client secret obtained (length ${#SECRET_VALUE})"
+
+              cat <<EOF >/shared/secret-keycloak.yaml
+              apiVersion: v1
+              kind: Secret
+              metadata:
+                name: ${OAUTHPROXY_SECRET_NAME}
+                namespace: ${KEYCLOAK_NAMESPACE}
+              type: Opaque
+              stringData:
+                clientID: "${OAUTHPROXY_CLIENT_ID}"
+                client-id: "${OAUTHPROXY_CLIENT_ID}"
+                clientSecret: "${SECRET_VALUE}"
+                client-secret: "${SECRET_VALUE}"
+                cookieSecret: "${OAUTHPROXY_COOKIE_SECRET}"
+                cookie-secret: "${OAUTHPROXY_COOKIE_SECRET}"
+                OAUTHPROXY_CLIENT_SECRET: "${SECRET_VALUE}"
+              EOF
+              cat <<EOF >/shared/secret-oauth2-proxy.yaml
+              apiVersion: v1
+              kind: Secret
+              metadata:
+                name: ${OAUTHPROXY_SECRET_NAME}
+                namespace: ${OAUTHPROXY_NAMESPACE}
+              type: Opaque
+              stringData:
+                clientID: "${OAUTHPROXY_CLIENT_ID}"
+                client-id: "${OAUTHPROXY_CLIENT_ID}"
+                clientSecret: "${SECRET_VALUE}"
+                client-secret: "${SECRET_VALUE}"
+                cookieSecret: "${OAUTHPROXY_COOKIE_SECRET}"
+                cookie-secret: "${OAUTHPROXY_COOKIE_SECRET}"
+                OAUTH2_PROXY_CLIENT_SECRET: "${SECRET_VALUE}"
+              EOF
+              echo "[oauthproxy-sync] Manifests written for ${KEYCLOAK_NAMESPACE} and ${OAUTHPROXY_NAMESPACE}"
+          env:
+            - name: HOME
+              value: /tmp
+            - name: KC_SERVER_URL
+              value: {{ include "keycloak-chart.url" . | quote }}
+            - name: KC_ADMIN_REALM
+              value: master
+            {{- include "keycloak-chart.adminEnv" . | nindent 12 }}
+            - name: KC_REALM
+              value: {{ $o.realm | quote }}
+            - name: OAUTHPROXY_CLIENT_ID
+              value: {{ $o.clientId | quote }}
+            - name: OAUTHPROXY_SECRET_NAME
+              value: {{ $o.secretName | quote }}
+            - name: KEYCLOAK_NAMESPACE
+              value: {{ .Release.Namespace | quote }}
+            - name: OAUTHPROXY_NAMESPACE
+              value: {{ $o.namespace | quote }}
+            - name: OAUTHPROXY_COOKIE_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $o.cookieSecret.name }}
+                  key: {{ $o.cookieSecret.key }}
+          volumeMounts:
+            - name: shared
+              mountPath: /shared
+            - name: tmp
+              mountPath: /tmp
+        - name: apply-secret
+          image: {{ .Values.jobs.images.kubectl | quote }}
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            {{- include "keycloak-chart.kubectlSecurityContext" . | nindent 12 }}
+          args: ["apply", "-f", "/shared/"]
+          env:
+            - name: HOME
+              value: /tmp
+          volumeMounts:
+            - name: shared
+              mountPath: /shared
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      containers:
+        - name: restart-oauth2-proxy
+          image: {{ .Values.jobs.images.kubectl | quote }}
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            {{- include "keycloak-chart.kubectlSecurityContext" . | nindent 12 }}
+          args:
+            - delete
+            - pod
+            - --namespace={{ $o.namespace }}
+            - --selector={{ $o.selector }}
+            - --ignore-not-found
+            - --wait=false
+          env:
+            - name: HOME
+              value: /tmp
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+{{- end }}

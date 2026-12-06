@@ -1,0 +1,35 @@
+# keycloak-chart, LOCAL (pik8s) overrides merged on top of base.values.yaml.
+#
+# Delivered through a Flux configMapGenerator with postBuild substitution: CLUSTER_DOMAIN
+# below is filled in by Flux. Any other dollar sign in this file must be written doubled.
+
+domain: ${CLUSTER_DOMAIN}
+
+keycloakx:
+  ## Admin credentials come from keycloak-admin-secret. They only create the admin on an
+  ## EMPTY database: once the admin exists (for example after a database restore),
+  ## Keycloak ignores them, so that Secret must hold the admin's real password or the Jobs
+  ## cannot log in.
+  extraEnv: |
+    - name: KC_HOSTNAME
+      value: sso.${CLUSTER_DOMAIN}
+    - name: KC_HOSTNAME_STRICT
+      value: "false"
+    - name: KC_HOSTNAME_STRICT_HTTPS
+      value: "false"
+    - name: KC_HOSTNAME_BACKCHANNEL_DYNAMIC
+      value: "false"
+    - name: KC_CACHE
+      value: local
+    - name: KC_DB_SCHEMA
+      value: public
+    - name: KC_BOOTSTRAP_ADMIN_USERNAME
+      valueFrom:
+        secretKeyRef:
+          name: keycloak-admin-secret
+          key: username
+    - name: KC_BOOTSTRAP_ADMIN_PASSWORD
+      valueFrom:
+        secretKeyRef:
+          name: keycloak-admin-secret
+          key: password

@@ -1,0 +1,87 @@
+{{- if .Values.jobs.enabled }}
+# Realm import with keycloak-config-cli (official adorsys image). Replaces Bitnami's
+# built-in keycloakConfigCli Job: same hook, same weight (runs before the two syncs),
+# same input, the keycloak-users-realm ConfigMap that Flux generates from the realm
+# export in local/ or sandbox/.
+#
+# The HelmRelease sets disableWait, so this hook fires right after the objects are
+# created and Keycloak may still be starting (or migrating its schema). The
+# availability check waits for it; Helm runs the next hook only after this one completes.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ .Release.Name }}-realm-import
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "keycloak-chart.labels" . | nindent 4 }}
+    app.kubernetes.io/name: keycloak-realm-import
+  annotations:
+    helm.sh/hook: post-install,post-upgrade,post-rollback
+    helm.sh/hook-weight: "5"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 1
+  template:
+    metadata:
+      labels:
+        {{- include "keycloak-chart.labels" . | nindent 8 }}
+        app.kubernetes.io/name: keycloak-realm-import
+      annotations:
+        sidecar.istio.io/inject: "false"
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        fsGroup: 65534
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: keycloak-config-cli
+          image: {{ .Values.jobs.images.configCli | quote }}
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          env:
+            # ref: https://github.com/adorsys/keycloak-config-cli#configuration
+            - name: KEYCLOAK_URL
+              value: {{ printf "%s/" (include "keycloak-chart.url" .) | quote }}
+            - name: KEYCLOAK_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.jobs.adminSecret.name }}
+                  key: {{ .Values.jobs.adminSecret.usernameKey }}
+            - name: KEYCLOAK_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.jobs.adminSecret.name }}
+                  key: {{ .Values.jobs.adminSecret.passwordKey }}
+            - name: IMPORT_FILES_LOCATIONS
+              value: /config/*
+            - name: KEYCLOAK_AVAILABILITYCHECK_ENABLED
+              value: "true"
+            - name: KEYCLOAK_AVAILABILITYCHECK_TIMEOUT
+              value: {{ .Values.jobs.realmImport.availabilityTimeout | quote }}
+            - name: KEYCLOAK_SSL_VERIFY
+              value: "false"
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: realm
+              mountPath: /config
+              readOnly: true
+          resources:
+            {{- toYaml .Values.jobs.realmImport.resources | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: realm
+          configMap:
+            name: {{ .Values.jobs.realmImport.configMap }}
+{{- end }}

@@ -1,0 +1,35 @@
+# Patterns to ignore when building packages.
+# This supports shell glob matching, relative path matching, and
+# negation (prefixed with !). Only one pattern per line.
+.DS_Store
+# Common VCS dirs
+.git/
+.gitignore
+.bzr/
+.bzrignore
+.hg/
+.hgignore
+.svn/
+# Common backup files
+*.swp
+*.bak
+*.tmp
+*.orig
+*~
+# Various IDEs
+.project
+.idea/
+*.tmproj
+.vscode/
+
+# Realm exports: Flux turns the current one into the keycloak-users-realm ConfigMap
+# straight from the repo (clusters/<env>/config/kustomization.yaml). Not chart content.
+local/
+sandbox/
+
+# Repo tooling and docs assets, not chart content.
+.gitlab-ci.yml
+.yamllint.yml
+*.png
+tmp.yaml
+temp.yaml
