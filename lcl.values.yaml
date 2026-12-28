@@ -1,0 +1,50 @@
+# keycloak-chart, LOCAL (pik8s) overrides merged on top of base.values.yaml.
+#
+# Delivered through a Flux configMapGenerator with postBuild substitution: CLUSTER_DOMAIN
+# below is filled in by Flux. Any other dollar sign in this file must be written doubled.
+
+domain: ${CLUSTER_DOMAIN}
+
+## The Jobs log in with the admin service account (base default client_credentials). The
+## pik8s database predates it, so it was created once by hand (2026-12-20, see the README).
+
+keycloakx:
+  ## Bootstrap admins, created ONLY on an empty database (when the master realm is
+  ## created); afterwards Keycloak ignores these variables:
+  ##   KC_BOOTSTRAP_ADMIN_USERNAME/PASSWORD        admin user from keycloak-admin-secret,
+  ##                                               for console logins. Neither the Jobs
+  ##                                               nor admin-api need it any more.
+  ##   KC_BOOTSTRAP_ADMIN_CLIENT_ID/CLIENT_SECRET  admin service account from
+  ##                                               keycloak-admin-client, what the Jobs and
+  ##                                               admin-api log in with. Never delete it.
+  extraEnv: |
+    - name: KC_HOSTNAME
+      value: sso.${CLUSTER_DOMAIN}
+    - name: KC_HOSTNAME_STRICT
+      value: "false"
+    - name: KC_HOSTNAME_BACKCHANNEL_DYNAMIC
+      value: "false"
+    - name: KC_CACHE
+      value: local
+    - name: KC_DB_SCHEMA
+      value: public
+    - name: KC_BOOTSTRAP_ADMIN_USERNAME
+      valueFrom:
+        secretKeyRef:
+          name: keycloak-admin-secret
+          key: username
+    - name: KC_BOOTSTRAP_ADMIN_PASSWORD
+      valueFrom:
+        secretKeyRef:
+          name: keycloak-admin-secret
+          key: password
+    - name: KC_BOOTSTRAP_ADMIN_CLIENT_ID
+      valueFrom:
+        secretKeyRef:
+          name: keycloak-admin-client
+          key: client-id
+    - name: KC_BOOTSTRAP_ADMIN_CLIENT_SECRET
+      valueFrom:
+        secretKeyRef:
+          name: keycloak-admin-client
+          key: client-secret
